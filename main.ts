@@ -205,12 +205,17 @@ function weightedMarginals(b, s, q, n, sc) {
   const nextOf = (j, p) => (p + b[j] === n ? n : p + b[j] + 1);
   const blockW = sc.logBlockW;
   blockW.fill(0, 0, k * n1);
+  // Block weights via prefix products of 2q (reset at q=0 cells, which
+  // no fitting block can cover): one pass instead of a product loop
+  // per block placement.
+  const pref = sc.diff;
+  pref[0] = 1;
+  for (let i = 0; i < n; i++) pref[i + 1] = q[i] === 0 ? 1 : pref[i] * 2 * q[i];
   for (let j = 0; j < k; j++) {
     const len = b[j];
     for (let p = 0; p + len <= n; p++) {
       if (!fits[j * n1 + p]) continue;
-      let w = 1;
-      for (let i = p; i < p + len; i++) w *= 2 * q[i];
+      let w = pref[p + len] / pref[p];
       if (p + len < n) w *= 2 * (1 - q[p + len]);
       blockW[j * n1 + p] = w;
     }
@@ -241,7 +246,8 @@ function weightedMarginals(b, s, q, n, sc) {
     }
   }
   const p = sc.p;
-  p.fill(0, 0, n);
+  const diff = sc.diff;
+  diff.fill(0, 0, n + 1);
   for (let j = 0; j < k; j++) {
     const len = b[j];
     for (let start = 0; start + len <= n; start++) {
@@ -249,8 +255,14 @@ function weightedMarginals(b, s, q, n, sc) {
       if (!w) continue;
       const ways = (fw[start * k1 + j] * w * bw[nextOf(j, start) * k1 + j + 1]) / Z;
       if (!ways) continue;
-      for (let i = start; i < start + len; i++) p[i] += ways;
+      diff[start] += ways;
+      diff[start + len] -= ways;
     }
+  }
+  let acc = 0;
+  for (let i = 0; i < n; i++) {
+    acc += diff[i];
+    p[i] = acc;
   }
   for (let i = 0; i < n; i++) {
     if (s[i] === FILLED) p[i] = 1;
@@ -675,6 +687,8 @@ class Solver {
     this.phase = null;
     this.conflictLine = -1;
     this.lineCache = new Map();
+    this.infoCache = new Map();
+    this.incomplete = false;
     this.stats = { bpRounds: 0, decimations: 0, backtracks: 0, flips: 0, restarts: 0, propLines: 0 };
     const maxN = Math.max(this.W, this.H);
     let maxK = 0;
@@ -693,6 +707,7 @@ class Solver {
       lfw: new Float64Array((maxN + 1) * (maxK + 1)),
       lbw: new Float64Array((maxN + 1) * (maxK + 1)),
       p: new Float64Array(maxN),
+      diff: new Float64Array(maxN + 1),
       mu: new Float64Array(maxN),
       scoreCover: new Float64Array(maxN),
       scoreEmpty: new Float64Array(maxN),
@@ -756,7 +771,7 @@ class Solver {
       const line = queue[head++];
       inQueue[line] = 0;
       this.stats.propLines++;
-      this.work += 0.05;
+      this.work += 0.01;
       const n = this.gather(line, states);
       const forced = this.analyzeForcedCached(line, states, n);
       if (!forced) {
@@ -986,7 +1001,9 @@ class Solver {
   // Run BP for at most `rounds` full rounds; false when a line has no
   // placement under the fixed cells (a contradiction).
   runBP(rounds, damping, mode = 'sum') {
-    this.work += rounds * (this.W + this.H) * 0.04;
+    // Dirty-line skipping means a BP round usually touches a fraction
+    // of the lines; charge accordingly.
+    this.work += rounds * (this.W + this.H) * 0.06;
     if (this.work >= this.workCap) return true;
     if (this.bpAllDirty) {
       this.bpDirty.fill(1);
@@ -1418,12 +1435,26 @@ class Solver {
         sinceImprove = 0;
       }
     }
-    this.stats.bestCost = bestCost;
-    this.bestGrid = best;
     if (bestCost === 0) {
+      this.stats.bestCost = 0;
       for (let i = 0; i < N; i++) this.grid[i] = best[i] === 1 ? FILLED : EMPTY;
       this.unknowns = 0;
       return true;
+    }
+    // bestGrid consumers (deltaInfo, the exact finishes) expect
+    // FILLED/EMPTY cell values; this search works in 0/1. Convert, and
+    // keep the incumbent when this round did not actually beat it —
+    // overwriting bestGrid with a worse 0/1 grid silently corrupted
+    // every later finish's cost tables.
+    const converted = new Int8Array(N);
+    for (let i = 0; i < N; i++) converted[i] = best[i] === 1 ? FILLED : EMPTY;
+    const convertedCost = this.deltaInfo(converted).totalCost;
+    const incumbentCost = this.bestGrid ? this.deltaInfo(this.bestGrid).totalCost : Infinity;
+    if (convertedCost < incumbentCost) {
+      this.bestGrid = converted;
+      this.stats.bestCost = convertedCost;
+    } else {
+      this.stats.bestCost = incumbentCost;
     }
     return false;
   }
@@ -1487,7 +1518,7 @@ class Solver {
         return { idx, score: Math.min(rc, cc) };
       })
       .sort((a, b) => a.score - b.score || a.idx - b.idx);
-    for (let c = 0; c < Math.min(10, candidates.length); c++) {
+    for (let c = 0; c < Math.min(5, candidates.length); c++) {
       const idx = candidates[c].idx;
       if (this.grid[idx] !== UNKNOWN) continue;
       const row = Math.floor(idx / W);
@@ -1542,7 +1573,11 @@ class Solver {
       this.exhausted = true;
       return false;
     }
-    this.work += 4.0 + this.unknowns * 0.02;
+    // Charge per node tracks the propagation a node actually triggers,
+    // which is local to the branched component; the old rate
+    // (4 + unknowns * 0.02) starved every exact finish to a handful of
+    // nodes per phase slice.
+    this.work += 0.5 + this.unknowns * 0.0012;
     if (++this.nodes > this.nodeBudget) {
       this.exhausted = true;
       return false;
@@ -1563,14 +1598,24 @@ class Solver {
     }
     for (const line of lineSet) {
       const n = this.gather(line, states);
-      const an = this.analyzeInfo(this.lineClue[line], states, n);
-      info.set(line, { an: { ok: an.ok, count: an.count, fill: an.fill ? an.fill.slice(0, n) : null }, states: states.slice(0, n) });
-      if (an.ok && an.count >= 2 && an.count < branchCount) {
-        branchCount = an.count;
+      // Cache per-line placement counts by line state: most lines are
+      // unchanged between search nodes, and recomputing their DP each
+      // node dominated node cost.
+      const key = line + ':' + String.fromCharCode(...states.subarray(0, n));
+      let cached = this.infoCache.get(key);
+      if (!cached) {
+        const an = this.analyzeInfo(this.lineClue[line], states, n);
+        cached = { ok: an.ok, count: an.count, fill: an.fill ? an.fill.slice(0, n) : null };
+        if (this.infoCache.size > 30000) this.infoCache.clear();
+        this.infoCache.set(key, cached);
+      }
+      info.set(line, { an: cached, states: states.slice(0, n) });
+      if (cached.ok && cached.count >= 2 && cached.count < branchCount) {
+        branchCount = cached.count;
         branchLine = line;
       }
     }
-    const probed = cells.length <= 400 ? this.probe(cells, info) : false;
+    const probed = cells.length <= 250 ? this.probe(cells, info) : false;
     if (probed === null) return false;
     if (probed) {
       const mark = this.trail.length;
@@ -1587,10 +1632,10 @@ class Solver {
       const idx = this.lineIndex[branchLine];
       const n = idx.length;
       let placements;
-      if (branchCount <= 2000) {
+      if (branchCount <= 600) {
         const full = analyzeLine(this.lineClue[branchLine], lineStates, n);
         if (!full.ok) return false;
-        placements = enumeratePlacements(this.lineClue[branchLine], lineStates, n, full, 2000);
+        placements = enumeratePlacements(this.lineClue[branchLine], lineStates, n, full, 600);
       } else {
         const perp = branchLine < H ? this.mC : this.mR;
         const q = new Float64Array(n);
@@ -1600,25 +1645,55 @@ class Solver {
         const tables = weightedMarginals(this.lineClue[branchLine], lineStates, q, n, this.scratch);
         if (!tables.ok) return false;
         const seen = new Map();
-        for (let t = 0; t < 96; t++) {
+        for (let t = 0; t < 64; t++) {
           const pl = samplePlacement(this.lineClue[branchLine], lineStates, q, n, tables, this.scratch.logNotQ, this.rng);
           if (!pl) continue;
           const key = String.fromCharCode(...pl);
           if (!seen.has(key)) seen.set(key, pl);
         }
         placements = [...seen.values()];
+        // Always offer the incumbent's own placement for this line when
+        // it is clue-consistent: it is the single most likely correct
+        // placement and sampling may miss it.
+        if (this.bestGrid) {
+          const pl = new Int8Array(n);
+          let consistent = true;
+          for (let i = 0; i < n; i++) {
+            pl[i] = lineStates[i] !== UNKNOWN ? lineStates[i] : this.bestGrid[idx[i]];
+            if (lineStates[i] !== UNKNOWN && pl[i] !== lineStates[i]) consistent = false;
+          }
+          if (consistent) {
+            const blocks = [];
+            let run = 0;
+            for (let i = 0; i < n; i++) {
+              if (pl[i] === FILLED) run++;
+              else if (run > 0) { blocks.push(run); run = 0; }
+            }
+            if (run > 0) blocks.push(run);
+            const clue = this.lineClue[branchLine];
+            if (blocks.length === clue.length && blocks.every((v, i) => v === clue[i])) placements.push(pl);
+          }
+        }
       }
       const scored = placements.map((placement) => {
         let score = 0;
         for (let i = 0; i < n; i++) {
           if (lineStates[i] !== UNKNOWN) continue;
           score += placement[i] === FILLED ? this.belief[idx[i]] : 1 - this.belief[idx[i]];
+          // The incumbent grid is usually right on most cells; trying
+          // placements that agree with it first finds LNS solutions
+          // orders of magnitude sooner.
+          if (this.bestGrid && !this.noBestBonus && placement[i] === this.bestGrid[idx[i]]) score += 1.5;
         }
         if (this.randomize) score += this.rng() * 3;
         return { placement, score };
       });
       scored.sort((a, b) => b.score - a.score);
-      const tryLimit = branchCount <= 2000 ? scored.length : Math.min(10, scored.length);
+      // Trying every placement of a loose line is hopeless; cap the
+      // tries and mark the search incomplete so callers do not mistake
+      // a truncated failure for a proof of unsatisfiability.
+      const tryLimit = branchCount <= 600 ? scored.length : Math.min(48, scored.length);
+      if (tryLimit < scored.length) this.incomplete = true;
       for (let t = 0; t < tryLimit; t++) {
         const { placement } = scored[t];
         const mark = this.trail.length;
@@ -2079,7 +2154,51 @@ class Solver {
       return (rngState >>> 0) / 4294967296;
     };
     const bin = new Int8Array(this.N);
-    const initBin = (noise) => {
+    // The incumbent from earlier phases is the grid to beat; restarts
+    // below seed from it and only replace it on a strict improvement.
+    let bestBin = this.bestGrid ? Int8Array.from(this.bestGrid) : null;
+    let bestCost = bestBin ? this.deltaInfo(bestBin).totalCost : Infinity;
+    // A complete grid satisfying every clue of one orientation: sample
+    // each line's placement from the BP marginals of the crossing
+    // messages. Starting a restart row- or column-consistent reaches a
+    // far lower cost than rounding beliefs cell by cell.
+    const sampledInit = (fromRows, temper) => {
+      const states = new Int8Array(Math.max(this.W, this.H));
+      const q = new Float64Array(Math.max(this.W, this.H));
+      const lines = fromRows ? this.H : this.W;
+      for (let l = 0; l < lines; l++) {
+        const line = fromRows ? l : this.H + l;
+        const idx = this.lineIndex[line];
+        const n = idx.length;
+        const msg = fromRows ? this.mC : this.mR;
+        for (let i = 0; i < n; i++) {
+          states[i] = this.grid[idx[i]];
+          const m = states[i] === FILLED ? 1 : states[i] === EMPTY ? 0 : msg[idx[i]];
+          q[i] = Math.min(0.999999, Math.max(0.000001, 0.5 + (m - 0.5) * temper));
+        }
+        const tables = weightedMarginals(this.lineClue[line], states, q, n, this.scratch);
+        const pl = tables.ok ? samplePlacement(this.lineClue[line], states, q, n, tables, this.scratch.logNotQ, rand) : null;
+        for (let i = 0; i < n; i++) bin[idx[i]] = pl ? pl[i] : this.belief[idx[i]] >= 0.5 ? FILLED : EMPTY;
+      }
+    };
+    const initBin = (noise, restartIdx) => {
+      if (restartIdx === 1) { sampledInit(true, 1); return; }
+      if (restartIdx === 2) { sampledInit(false, 1); return; }
+      if (restartIdx === 3) { sampledInit(true, 0.55); return; }
+      if (restartIdx === 4) { sampledInit(false, 0.55); return; }
+      if (restartIdx >= 5 && bestBin) {
+        // Perturb the incumbent only where it is itself unsure: low
+        // flip-delta cells and cells BP is not confident about.
+        const { delta } = this.deltaInfo(bestBin);
+        for (let i = 0; i < this.N; i++) {
+          let v = bestBin[i];
+          if (this.grid[i] === UNKNOWN && (delta[i] <= 4 || Math.abs(this.belief[i] - 0.5) < 0.25) && rand() < 0.3) {
+            v = v === FILLED ? EMPTY : FILLED;
+          }
+          bin[i] = v;
+        }
+        return;
+      }
       for (let i = 0; i < this.N; i++) {
         let v = this.grid[i] !== UNKNOWN ? this.grid[i] : this.belief[i] >= 0.5 ? FILLED : EMPTY;
         if (noise > 0 && this.grid[i] === UNKNOWN && Math.abs(this.belief[i] - 0.5) < 0.3 && rand() < noise) {
@@ -2134,11 +2253,17 @@ class Solver {
       costs[line] = 0;
       dirty[line] = 1;
     };
-    let bestBin = null;
-    let bestCost = Infinity;
     let moves = 0;
+    // Near-best grid from each restart, for the voting LNS finish:
+    // cells where diverse restarts disagree are the likeliest errors.
+    this.restartGrids = [];
     for (let restart = 0; restart <= restarts; restart++) {
-      initBin(restart === 0 ? 0 : 0.25);
+      initBin(restart === 0 ? 0 : 0.25, restart);
+      // moveBudget is per restart: a shared budget let the first restart
+      // consume everything, so the diverse later inits never ran.
+      let movesThisRestart = 0;
+      let restartBestBin = null;
+      let restartBestCost = Infinity;
       for (let line = 0; line < totalLines; line++) rebuildLine(line);
       let totalCost = 0;
       for (let line = 0; line < totalLines; line++) totalCost += costs[line];
@@ -2146,7 +2271,7 @@ class Solver {
       const lineWeight = new Float64Array(totalLines).fill(1);
       let sideways = 0;
       let sinceImprove = 0;
-      while (moves < moveBudget && this.work < this.workCap) {
+      while (movesThisRestart < moveBudget && this.work < this.workCap) {
         if (totalCost === 0) break;
         let pickLine = -1;
         let pickCost = 0;
@@ -2176,6 +2301,7 @@ class Solver {
         const { placement, weight } = this.weightedPlacement(pickLine, wF, wE);
         const gain = pickCost * lineWeight[pickLine] - weight;
         moves++;
+        movesThisRestart++;
         this.work += 1.0;
         if (gain > 0 || (gain === 0 && sideways < 30)) {
           if (gain === 0) sideways++;
@@ -2209,6 +2335,10 @@ class Solver {
             if (costs[line] > 0) lineWeight[line] = Math.min(50, lineWeight[line] + 1);
           }
         }
+        if (totalCost < restartBestCost) {
+          restartBestCost = totalCost;
+          restartBestBin = Int8Array.from(bin);
+        }
         if (totalCost < bestCost) {
           sinceImprove = 0;
           bestCost = totalCost;
@@ -2217,12 +2347,13 @@ class Solver {
           if (bestCost === 0) break;
         }
       }
-      if (bestCost === 0 || moves >= moveBudget || this.work >= this.workCap) break;
+      if (restartBestBin && restartBestCost <= bestCost + 15) this.restartGrids.push(restartBestBin);
+      if (bestCost === 0 || this.work >= this.workCap) break;
     }
-    this.stats.bestCost = bestCost;
     this.stats.flips += moves;
     if (bestBin) {
       this.bestGrid = bestBin;
+      this.stats.bestCost = bestCost;
       if (bestCost === 0) {
         this.undo(0);
         for (let i = 0; i < this.N; i++) this.setCell(i, bestBin[i]);
@@ -2479,10 +2610,295 @@ class Solver {
       }
       this.nodes = 0;
       this.exhausted = false;
-      this.nodeBudget = Math.min(1500, Math.max(0, (this.workCap - this.work) / 20.0));
+      // Reserve a share of the remaining work for the next escalation.
+      const share = threshold >= 8 ? 1.0 : 0.45;
+      this.nodeBudget = Math.min(3000, Math.max(0, ((this.workCap - this.work) * share) / 4.0));
       if (this.search() && this.verify()) return true;
       if (process.env.MAKEFUN_DEBUG) console.error(`  componentLNS threshold=${threshold} failed nodes=${this.nodes} exhausted=${this.exhausted} unknowns=${this.unknowns}`);
     }
+    return false;
+  }
+
+  // Belief-guided LNS finish. Fix only the cells where clean BP belief
+  // strongly agrees with the best grid; free everything else (including
+  // uncertain cells inside violated lines). When exact search refutes
+  // the fixed set, free the next batch of fixed cells whose agreement
+  // margin is smallest and retry — a shallow refutation means a wrong
+  // fixed cell is near the surface, and margin order frees the least
+  // trustworthy fixings first.
+  beliefLNS() {
+    if (!this.bestGrid) return false;
+    const bin = this.bestGrid;
+    // Clean BP beliefs, unbiased by any decimation decisions.
+    this.undo(0);
+    if (!this.propagate(this.allLines())) return false;
+    this.mR.fill(0.5);
+    this.mC.fill(0.5);
+    this.bpAllDirty = true;
+    this.runBP(80, 0.5);
+    const belief = Float64Array.from(this.belief);
+    const { costs } = this.deltaInfo(bin);
+    const margin = new Float64Array(this.N);
+    for (let cell = 0; cell < this.N; cell++) {
+      margin[cell] = bin[cell] === FILLED ? belief[cell] : 1 - belief[cell];
+    }
+    const free = new Uint8Array(this.N);
+    let freeCount = 0;
+    const freeCell = (cell) => {
+      if (!free[cell]) {
+        free[cell] = 1;
+        freeCount++;
+      }
+    };
+    // Voting across diverse line-LS restarts: a cell the restarts
+    // disagree on is freed even when BP agrees with the incumbent,
+    // because BP and line-LS errors are correlated.
+    const grids = this.restartGrids && this.restartGrids.length >= 3 ? this.restartGrids : null;
+    for (let cell = 0; cell < this.N; cell++) {
+      const row = Math.floor(cell / this.W);
+      const col = this.H + (cell % this.W);
+      const inViolated = costs[row] > 0 || costs[col] > 0;
+      let disagree = false;
+      if (grids) {
+        const v0 = grids[0][cell];
+        for (let g = 1; g < grids.length; g++) {
+          if (grids[g][cell] !== v0) {
+            disagree = true;
+            break;
+          }
+        }
+      }
+      if ((disagree && margin[cell] < 0.92) || margin[cell] < 0.75 || (inViolated && Math.abs(belief[cell] - 0.5) < 0.42)) freeCell(cell);
+    }
+    // Fixed cells in increasing margin order, for refutation-driven freeing.
+    const fixedByMargin = [];
+    for (let cell = 0; cell < this.N; cell++) if (!free[cell]) fixedByMargin.push(cell);
+    fixedByMargin.sort((a, b) => margin[a] - margin[b] || a - b);
+    let freePtr = 0;
+    for (let iter = 0; iter < 12 && this.work < this.workCap; iter++) {
+      // Build the subproblem: fix non-free cells to the best grid,
+      // freeing whole lines whenever fixing or propagation conflicts.
+      let consistent = false;
+      for (let attempt = 0; attempt < 120 && !consistent && this.work < this.workCap; attempt++) {
+        this.undo(0);
+        if (!this.propagate(this.allLines())) return false;
+        let conflictCell = -1;
+        const dirty = [];
+        for (let cell = 0; cell < this.N; cell++) {
+          if (free[cell]) continue;
+          if (this.grid[cell] === UNKNOWN) {
+            if (!this.setCell(cell, bin[cell])) {
+              conflictCell = cell;
+              break;
+            }
+            dirty.push(Math.floor(cell / this.W), this.H + (cell % this.W));
+          } else if (this.grid[cell] !== bin[cell]) {
+            conflictCell = cell;
+            break;
+          }
+        }
+        if (conflictCell >= 0) {
+          const row = Math.floor(conflictCell / this.W);
+          const col = this.H + (conflictCell % this.W);
+          for (const line of [row, col]) for (const c of this.lineIndex[line]) freeCell(c);
+          continue;
+        }
+        if (!this.propagate(dirty)) {
+          const line = this.conflictLine;
+          if (line < 0) break;
+          const idx = this.lineIndex[line];
+          for (let i = 0; i < idx.length; i++) {
+            const c = idx[i];
+            freeCell(c);
+            if (this.grid[c] !== UNKNOWN) {
+              const cross = this.crossLine(line, i);
+              for (const cc of this.lineIndex[cross]) freeCell(cc);
+            }
+          }
+          continue;
+        }
+        consistent = true;
+      }
+      if (process.env.MAKEFUN_DEBUG) console.error(`  beliefLNS iter=${iter} free=${freeCount} consistent=${consistent} unknowns=${this.unknowns}`);
+      if (!consistent) break;
+      if (this.unknowns === 0) {
+        if (this.verify()) return true;
+        break;
+      }
+      this.runBP(40, 0.5);
+      this.nodes = 0;
+      this.exhausted = false;
+      this.incomplete = false;
+      const nodeCap = Math.min(4000, 600 + iter * 600);
+      this.nodeBudget = Math.min(nodeCap, Math.max(0, (this.workCap - this.work) / 2.5));
+      if (this.search() && this.verify()) return true;
+      if (process.env.MAKEFUN_DEBUG) console.error(`  beliefLNS iter=${iter} search failed nodes=${this.nodes} exhausted=${this.exhausted} incomplete=${this.incomplete} unknowns=${this.unknowns}`);
+      if (this.exhausted || this.incomplete) break;
+      // Refuted: the fixed set is wrong somewhere. Free the next batch
+      // of least-trusted fixed cells and retry.
+      let freed = 0;
+      while (freePtr < fixedByMargin.length && freed < 200) {
+        const cell = fixedByMargin[freePtr++];
+        if (!free[cell]) {
+          freeCell(cell);
+          freed++;
+        }
+      }
+      if (freed === 0) break;
+    }
+    return false;
+  }
+
+  // Fixed cells sharing a row or column with at least one knot cell:
+  // the frontier where a wrong fixed value can still poison the knot.
+  touchingCells(knot) {
+    const { W, H, N } = this;
+    const touchedLines = new Uint8Array(W + H);
+    for (let i = 0; i < N; i++) {
+      if (!knot[i]) continue;
+      touchedLines[Math.floor(i / W)] = 1;
+      touchedLines[H + (i % W)] = 1;
+    }
+    const touching = [];
+    for (let i = 0; i < N; i++) {
+      if (knot[i]) continue;
+      if (touchedLines[Math.floor(i / W)] || touchedLines[H + (i % W)]) touching.push(i);
+    }
+    return touching;
+  }
+
+  // Conflict-driven knot repair. Start from the violated lines of the
+  // best grid, fix everything else, and propagate. A propagation
+  // contradiction names a line whose fixed cells cannot all be right:
+  // free that line and the crossing lines that forced values into it,
+  // then retry. This grows the free set only where the incumbent is
+  // provably wrong, unlike ring expansion which frees the whole grid
+  // in one step. A consistent subproblem goes to exact search; a
+  // refuted one frees the least-trusted fixed cells touching the knot.
+  knotRepair(entailed) {
+    if (!this.bestGrid) return false;
+    const { W, H, N } = this;
+    const bin = this.bestGrid;
+    const { costs } = this.deltaInfo(bin);
+    const knotLines = new Set();
+    for (let line = 0; line < W + H; line++) if (costs[line] > 0) knotLines.add(line);
+    if (knotLines.size === 0) return false;
+    // Belief margins rank fixed cells by trust for refutation freeing.
+    const margin = new Float64Array(N);
+    for (let i = 0; i < N; i++) margin[i] = bin[i] === FILLED ? this.belief[i] : 1 - this.belief[i];
+    // Individually freed cells: search-driven expansion releases single
+    // suspect cells instead of whole lines, growing the knot gently.
+    const freedCells = new Set();
+    for (let round = 0; round < 60 && this.work < this.workCap; round++) {
+      const knot = new Uint8Array(N);
+      let knotSize = 0;
+      for (const line of knotLines) {
+        for (const cell of this.lineIndex[line]) {
+          if (!knot[cell]) {
+            knot[cell] = 1;
+            knotSize++;
+          }
+        }
+      }
+      for (const cell of freedCells) {
+        if (!knot[cell]) {
+          knot[cell] = 1;
+          knotSize++;
+        }
+      }
+      if (process.env.MAKEFUN_DEBUG) console.error(`  knotRepair top round=${round} lines=${knotLines.size} cells=${knotSize} work=${Math.round(this.work)}/${Math.round(this.workCap)}`);
+      if (knotSize > 3400) break;
+      this.undo(0);
+      this.trail = [];
+      this.unknowns = 0;
+      for (let i = 0; i < N; i++) {
+        if (knot[i] && entailed[i] === UNKNOWN) {
+          this.grid[i] = UNKNOWN;
+          this.unknowns++;
+        } else {
+          this.grid[i] = entailed[i] !== UNKNOWN ? entailed[i] : bin[i];
+        }
+      }
+      this.bpAllDirty = true;
+      if (!this.propagate(this.allLines())) {
+        const line = this.conflictLine;
+        if (process.env.MAKEFUN_DEBUG) console.error(`  knotRepair round=${round} lines=${knotLines.size} cells=${knotSize} conflict=${line}`);
+        if (line < 0) break;
+        knotLines.add(line);
+        const idx = this.lineIndex[line];
+        // Crossing lines of knot cells that propagation forced into
+        // this line are the suspects. Free only the few least trusted
+        // per round (forced value disagreeing with the incumbent
+        // first, then smallest belief margin) so the knot grows
+        // gradually instead of swallowing the grid.
+        const suspects = [];
+        for (let i = 0; i < idx.length; i++) {
+          if (knot[idx[i]] && this.grid[idx[i]] !== UNKNOWN) suspects.push(i);
+        }
+        suspects.sort((a, b) => {
+          const da = this.grid[idx[a]] !== bin[idx[a]] ? 0 : 1;
+          const db = this.grid[idx[b]] !== bin[idx[b]] ? 0 : 1;
+          return da - db || margin[idx[a]] - margin[idx[b]] || a - b;
+        });
+        const before = knotLines.size;
+        for (let t = 0; t < Math.min(8, suspects.length); t++) knotLines.add(this.crossLine(line, suspects[t]));
+        if (knotLines.size === before) {
+          // Every suspect line is already free, so the contradiction
+          // must involve fixed cells of the conflict line itself:
+          // free the crossing lines of its least trusted fixed cells.
+          const fixed = [];
+          for (let i = 0; i < idx.length; i++) if (!knot[idx[i]]) fixed.push(i);
+          fixed.sort((a, b) => margin[idx[a]] - margin[idx[b]] || a - b);
+          for (let t = 0; t < Math.min(8, fixed.length); t++) knotLines.add(this.crossLine(line, fixed[t]));
+          if (knotLines.size === before) {
+            // Second-order forcing: the values forced into the conflict
+            // line come from its crossing lines, so release the least
+            // trusted fixed cells of those crossing lines first.
+            let touching = [];
+            for (let i = 0; i < idx.length; i++) {
+              const cross = this.crossLine(line, i);
+              for (const cell of this.lineIndex[cross]) if (!knot[cell]) touching.push(cell);
+            }
+            if (touching.length === 0) touching = this.touchingCells(knot);
+            touching.sort((a, b) => margin[a] - margin[b] || a - b);
+            if (touching.length === 0) break;
+            for (let t = 0; t < Math.min(24, touching.length); t++) freedCells.add(touching[t]);
+          }
+        }
+        continue;
+      }
+      if (process.env.MAKEFUN_DEBUG) console.error(`  knotRepair round=${round} lines=${knotLines.size} cells=${knotSize} unknowns=${this.unknowns}`);
+      if (this.unknowns === 0) {
+        if (this.verify()) return true;
+        break;
+      }
+      this.runBP(40, 0.5);
+      // Small per-attempt budgets: an exhausted search releases more
+      // suspect cells and retries, which reaches a satisfiable knot
+      // sooner than one long search on a possibly unsatisfiable one.
+      const budget = 600;
+      this.nodes = 0;
+      this.exhausted = false;
+      this.incomplete = false;
+      this.nodeBudget = budget;
+      if (this.search() && this.verify()) return true;
+      if (process.env.MAKEFUN_DEBUG) console.error(`  knotRepair round=${round} search failed nodes=${this.nodes} exhausted=${this.exhausted} incomplete=${this.incomplete} unknowns=${this.unknowns}`);
+      if (this.work >= this.workCap) break;
+      // Refuted or out of budget: release the least-trusted fixed cells
+      // touching the knot, a few at a time, and retry. A wrong fixed
+      // cell makes the subproblem unsatisfiable; releasing suspects
+      // eventually frees it, and each retry re-propagates from a
+      // slightly larger knot.
+      const touching = this.touchingCells(knot);
+      touching.sort((a, b) => margin[a] - margin[b] || a - b);
+      if (touching.length === 0) break;
+      for (let t = 0; t < Math.min(16, touching.length); t++) freedCells.add(touching[t]);
+    }
+    this.grid.fill(UNKNOWN);
+    this.trail = [];
+    this.unknowns = N;
+    this.bpAllDirty = true;
+    this.propagate(this.allLines());
     return false;
   }
 
@@ -2533,10 +2949,19 @@ class Solver {
         this.runBP(40, 0.5);
         this.nodes = 0;
         this.exhausted = false;
-        this.nodeBudget = Math.min(12000, Math.max(0, (this.workCap - this.work) / 1.0));
+        // Tight early rings are cheap to refute or solve; do not let one
+        // ring burn the whole slice before the knot can expand. A ring
+        // whose propagation leaves few unknowns gets a deep budget:
+        // those subproblems are exactly the ones search can close.
+        const ringShare = ring >= 2 ? 1.0 : 0.5;
+        this.incomplete = false;
+        this.nodeBudget = Math.min(this.unknowns <= 400 ? 4000 : 1500, Math.max(0, ((this.workCap - this.work) * ringShare) / 2.5));
         if (this.search() && this.verify()) return true;
       }
-      if (process.env.MAKEFUN_DEBUG) console.error(`  knot ring ${ring}: lines=${knotLines.size} cells=${knotSize} unknowns=${this.unknowns}`);
+      if (process.env.MAKEFUN_DEBUG) console.error(`  knot ring ${ring}: lines=${knotLines.size} cells=${knotSize} unknowns=${this.unknowns} nodes=${this.nodes} exhausted=${this.exhausted} incomplete=${this.incomplete}`);
+      // Expanding to nearly the whole grid makes the subproblem the
+      // original puzzle; search cannot close that on this budget.
+      if (knotSize > 2500) break;
       // Expand: add every line sharing a cell with the knot.
       const next = new Set(knotLines);
       for (let i = 0; i < N; i++) {
@@ -2570,8 +2995,15 @@ class Solver {
       this.randomize = restart > 0;
       this.nodes = 0;
       this.exhausted = false;
-      this.nodeBudget = Math.min(budget, totalBudget - spent, Math.max(0, (this.workCap - this.work) / 1.0));
-      if (this.search() && this.verify()) {
+      this.incomplete = false;
+      // Whole-puzzle search orders placements by BP belief alone: the
+      // incumbent grid's wrong cells otherwise steer every restart
+      // into the same dead end.
+      this.noBestBonus = true;
+      this.nodeBudget = Math.min(budget, totalBudget - spent, Math.max(0, (this.workCap - this.work) / 6.0));
+      const found = this.search() && this.verify();
+      this.noBestBonus = false;
+      if (found) {
         this.randomize = false;
         return true;
       }
@@ -2608,56 +3040,90 @@ class Solver {
     const cap = (f) => {
       this.workCap = Math.min(this.workBudget, f * this.workBudget);
     };
-    cap(0.22);
-    if (this.decimate2(300, 20000, 'sum') && this.verify()) return true;
-    dbg('decimate2 incomplete');
-    // Phase 4: line-based local search, then exact knot finish and a
-    // decimation guided by the best grid found.
-    cap(0.42);
-    this.runBP(80, 0.5);
-    if (this.lineLocalSearch(20000, 3) && this.verify()) return true;
-    dbg('line local search incomplete');
-    cap(0.48);
-    if (this.clusterLNS()) return true;
-    dbg('cluster lns incomplete');
-    if (this.finishKnot(entailed)) return true;
-    dbg('knot finish incomplete');
-    cap(0.58);
-    if (this.bestGrid) {
+    // Large puzzles: decimation stalls with thousands of unknowns and
+    // its partial state seeds line-LS no better than clean BP beliefs
+    // do, so spend that wall time on line-LS restarts and the exact
+    // finishes instead. Smaller puzzles keep the decimation path.
+    if (this.N >= 3600) {
+      // Some large puzzles fall to decimation alone; try it first with
+      // a small slice before the line-LS / knot-repair pipeline.
+      cap(0.08);
+      if (this.decimate2(300, 20000, 'sum') && this.verify()) return true;
+      dbg('decimate2 incomplete');
+      this.undo(0);
+      this.trail = [];
+      this.unknowns = this.N;
+      this.grid.fill(UNKNOWN);
+      this.bpAllDirty = true;
+      this.propagate(this.allLines());
+      cap(0.32);
+      this.runBP(120, 0.5);
+      if (this.lineLocalSearch(2500, 7) && this.verify()) return true;
+      dbg('line local search incomplete');
+      cap(0.72);
+      if (this.knotRepair(entailed)) return true;
+      dbg('knot repair incomplete');
+      cap(0.78);
+      this.runBP(50, 0.5);
+      if (this.lineLocalSearch(2500, 7) && this.verify()) return true;
+      dbg('line local search2 incomplete');
+      cap(0.93);
+      if (this.knotRepair(entailed)) return true;
+      dbg('knot repair2 incomplete');
+      cap(0.985);
+      if (this.restartSearch(20000)) return true;
+      dbg('restart search incomplete');
+      cap(0.995);
+      if (this.beliefLNS()) return true;
+      dbg('belief lns2 incomplete');
+      cap(1.0);
+      if (this.probeDecimate(1200, 5000) === 'solved' && this.verify()) return true;
+      dbg('probe decimate incomplete');
       this.undo(0);
       this.propagate(this.allLines());
-      const { delta } = this.deltaInfo(this.bestGrid);
       for (let i = 0; i < this.N; i++) {
-        const conf = Math.min(0.49, 0.05 + Math.max(0, delta[i]) * 0.03);
-        this.belief[i] = this.bestGrid[i] === FILLED ? 0.5 + conf : 0.5 - conf;
+        if (this.grid[i] === UNKNOWN) this.setCell(i, this.belief[i] >= 0.5 ? FILLED : EMPTY);
       }
-      if (this.decimate2(300, 20000, 'guide') && this.verify()) return true;
-      dbg('guided decimate incomplete');
+      return this.verify();
     }
-    // Phase 5: cell-flip local search from the current grid.
-    cap(0.64);
-    this.runBP(40, 0.5);
+    cap(0.2);
+    if (this.decimate2(300, 20000, 'sum') && this.verify()) return true;
+    dbg('decimate2 incomplete');
+    // Multi-restart line local search from clean BP beliefs, then the
+    // exact finishes. Profiling the shipped solver on stress sets
+    // showed guided decimation, cell-flip search and restart DFS
+    // barely moving the best cost while the exact finishes starved at
+    // a handful of search nodes; the caps below move their budget to
+    // line-LS restarts and to beliefLNS / knot / cluster finishes.
     const flipBudget = 120000;
-    if (this.localSearch(flipBudget, entailed) && this.verify()) return true;
-    dbg('local search incomplete');
-    if (this.finishKnot(entailed)) return true;
-    dbg('knot finish2 incomplete');
-    // Phase 4: DFS with restarts and probing from the clean state.
-    cap(0.7);
-    if (this.restartSearch(30000 + this.N * 4)) return true;
-    dbg('restart search incomplete');
-    // Second line-LS round with the improved best grid, then LNS again.
-    cap(0.82);
+    // Keep decimate2's partial state: its decisions and sharpened BP
+    // messages seed line-LS far better than clean beliefs do.
+    cap(0.42);
     this.runBP(60, 0.5);
-    if (this.lineLocalSearch(20000, 4) && this.verify()) return true;
-    dbg('line local search2 incomplete');
-    cap(0.88);
+    if (this.lineLocalSearch(2500, 7) && this.verify()) return true;
+    dbg('line local search incomplete');
+    cap(0.66);
+    if (this.beliefLNS()) return true;
+    dbg('belief lns incomplete');
+    cap(0.72);
+    if (this.finishKnot(entailed)) return true;
+    dbg('knot finish incomplete');
+    cap(0.76);
     if (this.clusterLNS()) return true;
-    dbg('cluster lns2 incomplete');
+    dbg('cluster lns incomplete');
+    // Second line-LS round, seeded from the incumbent best grid.
+    cap(0.88);
+    this.runBP(50, 0.5);
+    if (this.lineLocalSearch(2500, 7) && this.verify()) return true;
+    dbg('line local search2 incomplete');
+    cap(0.96);
+    if (this.beliefLNS()) return true;
+    dbg('belief lns2 incomplete');
+    cap(0.98);
     if (this.finishKnot(entailed)) return true;
     dbg('knot finish4 incomplete');
-    // Guided decimation again with the improved best grid.
-    cap(0.94);
+    // Guided decimation with the improved best grid.
+    cap(0.98);
     if (this.bestGrid) {
       this.undo(0);
       this.propagate(this.allLines());
@@ -2670,7 +3136,7 @@ class Solver {
       dbg('guided decimate2 incomplete');
     }
     // Phase 3b: max-product decimation from a clean state (messages reset).
-    cap(0.96);
+    cap(0.99);
     this.undo(0);
     this.propagate(this.allLines());
     this.mR.fill(0.5);
@@ -2685,7 +3151,7 @@ class Solver {
     if (this.finishKnot(entailed)) return true;
     dbg('knot finish2 incomplete');
     // Phase 5: probing decimation (BP ranks, exact propagation decides).
-    cap(0.98);
+    cap(1.0);
     if (this.probeDecimate(800, 150) === 'solved' && this.verify()) return true;
     dbg('probe decimate incomplete');
     if (this.unknowns <= 800) {
@@ -2706,7 +3172,7 @@ class Solver {
     if (this.unknowns <= 800) {
       this.nodes = 0;
       this.exhausted = false;
-      this.nodeBudget = Math.min(1500, Math.max(0, (this.workCap - this.work) / 20.0));
+      this.nodeBudget = Math.min(3000, Math.max(0, (this.workCap - this.work) / 4.0));
       if (this.search() && this.verify()) return true;
       dbg('dfs2 failed');
     }
@@ -2748,10 +3214,14 @@ const entries = readdirSync(INPUT_DIR)
   })
   .sort((a, b) => a.area - b.area || (a.id < b.id ? -1 : 1));
 let totalWork = 0;
-const TOTAL_WORK_BUDGET = 46000;
+// Work units track wall time at roughly 3 units per millisecond on
+// the reference VM; the caps below keep a worst-case set (four large
+// puzzles burning their full budget) inside the 60s limit while
+// giving exact search a usable node budget.
+const TOTAL_WORK_BUDGET = 62000;
 for (const { id, text, puzzle, area } of entries) {
   const solver = new Solver(puzzle, text);
-  const areaCap = area >= 3600 ? 14000 : area >= 1600 ? 6000 : area >= 400 ? 3000 : 1800;
+  const areaCap = area >= 3600 ? 17500 : area >= 1600 ? 6000 : area >= 400 ? 3000 : 1800;
   solver.workBudget = Math.min(areaCap, Math.max(800, TOTAL_WORK_BUDGET - totalWork));
   const solved = solver.solve();
   totalWork += solver.work;
