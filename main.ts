@@ -1542,6 +1542,11 @@ class Solver {
         this.setCell(idx, contradiction === FILLED ? EMPTY : FILLED);
         if (!this.propagate([row, col])) {
           this.undo(mark);
+          // Both values of this cell contradict: some fixed cell on
+          // its lines (or the propagation conflict line) is wrong.
+          // Name them so knotRepair frees suspects precisely instead
+          // of by belief margin alone.
+          this.probeConflict = [row, col, this.conflictLine];
           return null;
         }
         return true;
@@ -1559,6 +1564,7 @@ class Solver {
         }
         if (!this.propagate([...dirty])) {
           this.undo(mark);
+          this.probeConflict = [row, col, this.conflictLine];
           return null;
         }
         return true;
@@ -2144,9 +2150,13 @@ class Solver {
     return { placement, weight: F[n * k1 + k] };
   }
 
-  lineLocalSearch(moveBudget, restarts) {
+  lineLocalSearch(moveBudget, restarts, seedSalt = 0) {
     const totalLines = this.W + this.H;
-    let rngState = 0x9e3779b9;
+    // A fixed salt per call keeps the run deterministic while letting
+    // the second line-LS round sample different restarts instead of
+    // replaying the first round's random stream on a similar grid.
+    let rngState = (0x9e3779b9 ^ Math.imul(seedSalt + 1, 0x85ebca6b)) >>> 0;
+    if (rngState === 0) rngState = 0x9e3779b9;
     const rand = () => {
       rngState ^= rngState << 13;
       rngState ^= rngState >>> 17;
@@ -2182,6 +2192,17 @@ class Solver {
       }
     };
     const initBin = (noise, restartIdx) => {
+      if (restartIdx === 0 && this.decimateSeed) {
+        // Seed from decimate2's partial grid: its decided cells are
+        // propagation-checked BP decisions, and its beliefs rank the
+        // rest better than the post-reset beliefs do.
+        const sg = this.decimateSeed.grid;
+        const sb = this.decimateSeed.belief;
+        for (let i = 0; i < this.N; i++) {
+          bin[i] = sg[i] !== UNKNOWN ? sg[i] : sb[i] >= 0.5 ? FILLED : EMPTY;
+        }
+        return;
+      }
       if (restartIdx === 1) { sampledInit(true, 1); return; }
       if (restartIdx === 2) { sampledInit(false, 1); return; }
       if (restartIdx === 3) { sampledInit(true, 0.55); return; }
@@ -2302,7 +2323,10 @@ class Solver {
         const gain = pickCost * lineWeight[pickLine] - weight;
         moves++;
         movesThisRestart++;
-        this.work += 1.0;
+        // Measured LS move cost is ~0.24ms on the reference VM
+        // (~0.7 work units at 3 units/ms); charging 1.0 starved the
+        // restarts the diverse inits exist for.
+        this.work += 0.6;
         if (gain > 0 || (gain === 0 && sideways < 30)) {
           if (gain === 0) sideways++;
           else sideways = 0;
@@ -2348,7 +2372,15 @@ class Solver {
         }
       }
       if (restartBestBin && restartBestCost <= bestCost + 15) this.restartGrids.push(restartBestBin);
-      if (bestCost === 0 || this.work >= this.workCap) break;
+      // A single-digit incumbent is knot-finish territory: extra LS
+      // restarts shave cost marginally while burning the wall time
+      // the exact finish needs (s2 i008 spent 8309 flips reaching
+      // the same bestCost 3 the shipped slice reached in 3218).
+      // Exit at cost <=2 at once, or at <=5 once three restarts
+      // have had their chance to refine below it (exiting at 3 or 5
+      // immediately regressed fresh2 i007, whose knot needs the
+      // cost-2 incumbent its later restarts find).
+      if (bestCost <= 2 || (bestCost <= 5 && restart >= 2) || this.work >= this.workCap) break;
     }
     this.stats.flips += moves;
     if (bestBin) {
@@ -2775,14 +2807,25 @@ class Solver {
   // provably wrong, unlike ring expansion which frees the whole grid
   // in one step. A consistent subproblem goes to exact search; a
   // refuted one frees the least-trusted fixed cells touching the knot.
-  knotRepair(entailed) {
+  knotRepair(entailed, variant = 0) {
     if (!this.bestGrid) return false;
     const { W, H, N } = this;
     const bin = this.bestGrid;
-    const { costs } = this.deltaInfo(bin);
+    const { costs, delta } = this.deltaInfo(bin);
     const knotLines = new Set();
     for (let line = 0; line < W + H; line++) if (costs[line] > 0) knotLines.add(line);
     if (knotLines.size === 0) return false;
+    // The second repair call runs a gentler, deeper variant so it does
+    // not replay the first call's trajectory on a barely-changed
+    // incumbent: fewer lines freed per conflict, more cells freed per
+    // refutation, and a larger starting search budget.
+    // Gentle conflict growth reaches a consistent knot with far
+    // fewer unknowns (169 vs 804 on s3 i010 at 4 vs 8 lines per
+    // conflict), and gentle refutation freeing keeps each retry
+    // cheap enough for the phase slice to afford several rounds.
+    const freePerConflict = variant === 0 ? 5 : 3;
+    const freePerRefutation = variant === 0 ? 12 : 16;
+    const budgetBase = variant === 0 ? 500 : 900;
     // Belief margins rank fixed cells by trust for refutation freeing.
     const margin = new Float64Array(N);
     for (let i = 0; i < N; i++) margin[i] = bin[i] === FILLED ? this.belief[i] : 1 - this.belief[i];
@@ -2807,7 +2850,14 @@ class Solver {
         }
       }
       if (process.env.MAKEFUN_DEBUG) console.error(`  knotRepair top round=${round} lines=${knotLines.size} cells=${knotSize} work=${Math.round(this.work)}/${Math.round(this.workCap)}`);
-      if (knotSize > 3400) break;
+      // No knot-size cutoff before propagation: on hard incumbents the
+      // conflict-driven growth legitimately passes 3400 cells before
+      // the fixed remainder becomes consistent, and cutting there
+      // abandoned the repair before any search ran (s2 i007, s3 i010
+      // in final profiling). A consistent large knot still fixes
+      // hundreds of incumbent cells, which is exactly the constraint
+      // exact search needs; the round cap and the work cap bound the
+      // growth instead.
       this.undo(0);
       this.trail = [];
       this.unknowns = 0;
@@ -2841,7 +2891,7 @@ class Solver {
           return da - db || margin[idx[a]] - margin[idx[b]] || a - b;
         });
         const before = knotLines.size;
-        for (let t = 0; t < Math.min(8, suspects.length); t++) knotLines.add(this.crossLine(line, suspects[t]));
+        for (let t = 0; t < Math.min(freePerConflict, suspects.length); t++) knotLines.add(this.crossLine(line, suspects[t]));
         if (knotLines.size === before) {
           // Every suspect line is already free, so the contradiction
           // must involve fixed cells of the conflict line itself:
@@ -2849,7 +2899,7 @@ class Solver {
           const fixed = [];
           for (let i = 0; i < idx.length; i++) if (!knot[idx[i]]) fixed.push(i);
           fixed.sort((a, b) => margin[idx[a]] - margin[idx[b]] || a - b);
-          for (let t = 0; t < Math.min(8, fixed.length); t++) knotLines.add(this.crossLine(line, fixed[t]));
+          for (let t = 0; t < Math.min(freePerConflict, fixed.length); t++) knotLines.add(this.crossLine(line, fixed[t]));
           if (knotLines.size === before) {
             // Second-order forcing: the values forced into the conflict
             // line come from its crossing lines, so release the least
@@ -2872,27 +2922,68 @@ class Solver {
         if (this.verify()) return true;
         break;
       }
-      this.runBP(40, 0.5);
-      // Small per-attempt budgets: an exhausted search releases more
-      // suspect cells and retries, which reaches a satisfiable knot
-      // sooner than one long search on a possibly unsatisfiable one.
-      const budget = 600;
-      this.nodes = 0;
-      this.exhausted = false;
-      this.incomplete = false;
-      this.nodeBudget = budget;
-      if (this.search() && this.verify()) return true;
-      if (process.env.MAKEFUN_DEBUG) console.error(`  knotRepair round=${round} search failed nodes=${this.nodes} exhausted=${this.exhausted} incomplete=${this.incomplete} unknowns=${this.unknowns}`);
+      // 16 BP rounds suffice here: beliefs arrive sharp from the LS
+      // phases, and 40 rounds charged ~330 work per knot round,
+      // starving the freeing rounds that actually close hard knots.
+      this.runBP(16, 0.5);
+      // The node budget scales with the subproblem and grows across
+      // rounds: a flat 600-node cap starved consistent knots with
+      // 1300+ unknowns (fresh1 i008 exhausted every attempt while
+      // freed cells only added unknowns). A budget-spent search
+      // (exhausted) is not a refutation, so deepen once on the same
+      // knot before freeing cells; only a completed refutation (or a
+      // structurally truncated one) releases suspect cells.
+      let budget = Math.min(12000, budgetBase + Math.round(this.unknowns * 1.5) + round * 400);
+      // Inside the knot the incumbent is wrong by construction (these
+      // are its violated lines), so the placement bonus for agreeing
+      // with it steers search back into the same dead ends; order by
+      // BP belief alone here, as restartSearch does whole-puzzle.
+      this.noBestBonus = true;
+      this.probeConflict = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        this.nodes = 0;
+        this.exhausted = false;
+        this.incomplete = false;
+        this.nodeBudget = budget;
+        if (this.search() && this.verify()) {
+          this.noBestBonus = false;
+          return true;
+        }
+        if (process.env.MAKEFUN_DEBUG) console.error(`  knotRepair round=${round} attempt=${attempt} budget=${budget} search failed nodes=${this.nodes} exhausted=${this.exhausted} incomplete=${this.incomplete} unknowns=${this.unknowns}`);
+        if (!this.exhausted || this.work >= this.workCap) break;
+        budget *= 3;
+      }
+      this.noBestBonus = false;
       if (this.work >= this.workCap) break;
-      // Refuted or out of budget: release the least-trusted fixed cells
-      // touching the knot, a few at a time, and retry. A wrong fixed
-      // cell makes the subproblem unsatisfiable; releasing suspects
-      // eventually frees it, and each retry re-propagates from a
-      // slightly larger knot.
-      const touching = this.touchingCells(knot);
-      touching.sort((a, b) => margin[a] - margin[b] || a - b);
-      if (touching.length === 0) break;
-      for (let t = 0; t < Math.min(16, touching.length); t++) freedCells.add(touching[t]);
+      // Refuted or truncated: release suspect fixed cells and retry.
+      // A probe contradiction names the lines a wrong fixed cell
+      // must sit on, so those lines' least-trusted fixed cells go
+      // first; belief-margin order over the whole knot frontier is
+      // the fallback. Margin-only freeing needed 15+ rounds on s3
+      // i010 (refutations of 1, 7, 15, 47... nodes) and ran out of
+      // slice before reaching the wrong cells.
+      const pool = [];
+      const inPool = new Set();
+      if (this.probeConflict) {
+        for (const line of this.probeConflict) {
+          if (line == null || line < 0) continue;
+          for (const cell of this.lineIndex[line]) {
+            if (!knot[cell] && entailed[cell] === UNKNOWN && !inPool.has(cell)) {
+              inPool.add(cell);
+              pool.push(cell);
+            }
+          }
+        }
+        // Flip-delta first: a wrong incumbent cell is one whose
+        // flip barely raises (or lowers) line costs, which BP
+        // margin alone misses when beliefs are confidently wrong.
+        pool.sort((a, b) => delta[a] - delta[b] || margin[a] - margin[b] || a - b);
+      }
+      const touching = this.touchingCells(knot).filter((c) => !inPool.has(c) && entailed[c] === UNKNOWN);
+      touching.sort((a, b) => delta[a] - delta[b] || margin[a] - margin[b] || a - b);
+      const ordered = pool.concat(touching);
+      if (ordered.length === 0) break;
+      for (let t = 0; t < Math.min(freePerRefutation, ordered.length); t++) freedCells.add(ordered[t]);
     }
     this.grid.fill(UNKNOWN);
     this.trail = [];
@@ -3047,30 +3138,47 @@ class Solver {
     if (this.N >= 3600) {
       // Some large puzzles fall to decimation alone; try it first with
       // a small slice before the line-LS / knot-repair pipeline.
-      cap(0.08);
+      cap(0.13);
       if (this.decimate2(300, 20000, 'sum') && this.verify()) return true;
       dbg('decimate2 incomplete');
+      // Keep decimate2's partial grid and beliefs as the line-LS seed:
+      // discarding them forced LS to re-derive the same structure
+      // from raw beliefs, and its slice ran out after ~1 restart at
+      // bestCost 23 on s3 i010, where the seeded search reaches
+      // single digits and the knot finish closes.
+      // Only seed when decimate2 decided most cells: a seed grid
+      // that is still half belief-rounded starts LS worse than the
+      // plain belief rounding does (s2 i008, 2086 unknowns left).
+      this.decimateSeed = this.unknowns <= 1600 ? { grid: this.grid.slice(), belief: this.belief.slice() } : null;
       this.undo(0);
       this.trail = [];
       this.unknowns = this.N;
       this.grid.fill(UNKNOWN);
       this.bpAllDirty = true;
       this.propagate(this.allLines());
-      cap(0.32);
+      cap(0.41);
       this.runBP(120, 0.5);
-      if (this.lineLocalSearch(2500, 7) && this.verify()) return true;
+      if (this.lineLocalSearch(3500, 8, 0) && this.verify()) return true;
       dbg('line local search incomplete');
-      cap(0.72);
-      if (this.knotRepair(entailed)) return true;
+      // Knot1 either closes in its first rounds or not at all; a
+      // leaner slice hands its tail to LS2/knot2, which solve the
+      // puzzles knot1 leaves (s2 i007) without burning wall time.
+      cap(0.60);
+      if (this.knotRepair(entailed, 0)) return true;
       dbg('knot repair incomplete');
-      cap(0.78);
+      // The second LS round gets a different seed stream so its
+      // incumbent differs enough for the second repair to explore a
+      // different knot, instead of replaying the first; the wider
+      // knot2 slice affords the extra freeing rounds hard knots
+      // need after their first refutation.
+      cap(0.76);
       this.runBP(50, 0.5);
-      if (this.lineLocalSearch(2500, 7) && this.verify()) return true;
+      if (this.lineLocalSearch(3500, 9, 1) && this.verify()) return true;
       dbg('line local search2 incomplete');
-      cap(0.93);
-      if (this.knotRepair(entailed)) return true;
+      cap(0.97);
+      if (this.knotRepair(entailed, 1)) return true;
       dbg('knot repair2 incomplete');
-      cap(0.985);
+      cap(0.99);
       if (this.restartSearch(20000)) return true;
       dbg('restart search incomplete');
       cap(0.995);
